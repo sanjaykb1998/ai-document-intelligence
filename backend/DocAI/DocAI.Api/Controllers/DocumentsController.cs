@@ -71,10 +71,22 @@ public class DocumentsController : ControllerBase
     [HttpGet("{id:guid}/download")]
     public async Task<IActionResult> DownloadDocument(Guid id)
     {
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (userIdClaim == null)
+        {
+            return Unauthorized("Invalid token");
+        }
+        var userId = Guid.Parse(userIdClaim);
+
         var document = await _context.Documents.FindAsync(id);
         if (document == null)
         {
             return NotFound("Document not found");
+        }
+
+        if (document.UserId != userId)
+        {
+            return Forbid();
         }
 
         try
