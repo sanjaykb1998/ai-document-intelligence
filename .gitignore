@@ -27,6 +27,7 @@ Thumbs.db
 App_Data/
 Uploads/
 uploads/
+EmbeddingModel/
 *.pdf
 *.docx
 

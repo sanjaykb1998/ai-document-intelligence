@@ -2,7 +2,7 @@ import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
 import { Document } from '../models/document.model';
-import { AskResponse } from '../models/ask-response.model';
+import { AskResponse, ChatTurn } from '../models/ask-response.model';
 import { SearchResult } from '../models/search-result.model';
 import { environment } from '../../environments/environment';
 
@@ -46,10 +46,10 @@ export class DocumentService {
     );
   }
 
-  askQuestion(query: string): Observable<AskResponse> {
+  askQuestion(query: string, history: ChatTurn[], documentIds: string[]): Observable<AskResponse> {
     return this.http.post<AskResponse>(
       `${environment.apiUrl}/api/rag/ask`,
-      { query },
+      { query, history, documentIds },
       { withCredentials: true }
     );
   }

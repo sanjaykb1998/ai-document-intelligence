@@ -1,27 +1,25 @@
-﻿using System.Net.Http.Json;
-using System.Text.Json;
+﻿using System.Text.Json;
 using DocAI.Api.Models;
-using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.AI;
 
 public class DocumentChunkService
 {
+    private const string OnnxEmbeddingModel = "all-MiniLM-L6-v2";
+    private const string HashedEmbeddingModel = "hashed-256";
     private static readonly SemaphoreSlim FileLock = new(1, 1);
     private readonly string _indexFilePath;
-    private readonly IHttpClientFactory _httpClientFactory;
-    private readonly IConfiguration _configuration;
+    private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
     private readonly ILogger<DocumentChunkService> _logger;
 
     public DocumentChunkService(
         IWebHostEnvironment environment,
-        IHttpClientFactory httpClientFactory,
-        IConfiguration configuration,
-        ILogger<DocumentChunkService> logger)
+        ILogger<DocumentChunkService> logger,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddingGenerator = null)
     {
         var appDataPath = Path.Combine(environment.ContentRootPath, "App_Data");
         Directory.CreateDirectory(appDataPath);
         _indexFilePath = Path.Combine(appDataPath, "document-chunks.json");
-        _httpClientFactory = httpClientFactory;
-        _configuration = configuration;
+        _embeddingGenerator = embeddingGenerator;
         _logger = logger;
     }
 
@@ -86,29 +84,35 @@ public class DocumentChunkService
         }
     }
 
-    public async Task<IReadOnlyList<SearchResult>> SearchAsync(Guid userId, string query, int top = 5)
+    public async Task<IReadOnlyList<SearchResult>> SearchAsync(
+        Guid userId, string query, IReadOnlyCollection<Guid>? documentIds = null, int top = 5)
     {
-        var queryEmbedding = await GetEmbeddingAsync(query);
+        var restrictToDocuments = documentIds is { Count: > 0 };
+        var (queryEmbedding, queryModel) = await GetEmbeddingAsync(query);
         if (queryEmbedding.Length == 0 || queryEmbedding.All(value => value == 0))
         {
             return Array.Empty<SearchResult>();
         }
+
+        var hashedQueryEmbedding = queryModel == HashedEmbeddingModel ? queryEmbedding : BuildHashedEmbedding(query);
 
         await FileLock.WaitAsync();
         try
         {
             var chunks = await LoadChunksUnsafeAsync();
             return chunks
-                .Where(chunk => chunk.UserId == userId)
+                .Where(chunk => chunk.UserId == userId &&
+                    (!restrictToDocuments || documentIds!.Contains(chunk.DocumentId)))
                 .Select(chunk => new SearchResult
                 {
                     DocumentId = chunk.DocumentId,
                     FileName = chunk.FileName,
                     ChunkIndex = chunk.ChunkIndex,
                     Text = chunk.Text,
-                    Score = ScoreChunk(queryEmbedding, chunk, query)
+                    Score = ScoreChunk(queryEmbedding, queryModel, hashedQueryEmbedding, chunk, query)
                 })
-                .Where(result => result.Score > 0.1)
+                // Documents the user picked explicitly are always considered, however weak the match.
+                .Where(result => restrictToDocuments || result.Score > 0.1)
                 .OrderByDescending(result => result.Score)
                 .ThenBy(result => result.FileName)
                 .ThenBy(result => result.ChunkIndex)
@@ -128,6 +132,7 @@ public class DocumentChunkService
         for (var index = 0; index < chunkTexts.Count; index++)
         {
             var text = chunkTexts[index];
+            var (embedding, embeddingModel) = await GetEmbeddingAsync(text);
             chunks.Add(new DocumentChunk
             {
                 DocumentId = document.Id,
@@ -135,7 +140,8 @@ public class DocumentChunkService
                 FileName = document.FileName,
                 ChunkIndex = index,
                 Text = text,
-                Embedding = await GetEmbeddingAsync(text),
+                Embedding = embedding,
+                EmbeddingModel = embeddingModel,
                 CreatedAtUtc = DateTime.UtcNow
             });
         }
@@ -143,142 +149,22 @@ public class DocumentChunkService
         return chunks;
     }
 
-    private async Task<float[]> GetEmbeddingAsync(string text)
+    private async Task<(float[] Vector, string Model)> GetEmbeddingAsync(string text)
     {
-        // 1. Try Cloud Embedding API (Hugging Face / OpenAI / Jina) if API key is configured
-        var cloudApiKey = _configuration["Embedding:ApiKey"] ?? _configuration["HuggingFace:ApiKey"];
-        if (!string.IsNullOrWhiteSpace(cloudApiKey))
+        if (_embeddingGenerator != null)
         {
-            var cloudBaseUrl = _configuration["Embedding:BaseUrl"] ?? "https://router.huggingface.co/hf-inference/v1/embeddings";
-            var cloudModel = _configuration["Embedding:Model"] ?? "sentence-transformers/all-MiniLM-L6-v2";
-
             try
             {
-                var client = _httpClientFactory.CreateClient();
-                client.Timeout = TimeSpan.FromSeconds(10);
-                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cloudApiKey);
-
-                var reqBody = new { model = cloudModel, input = text };
-                var response = await client.PostAsJsonAsync(cloudBaseUrl, reqBody);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    await using var stream = await response.Content.ReadAsStreamAsync();
-                    using var json = await JsonDocument.ParseAsync(stream);
-                    if (TryReadEmbedding(json.RootElement, out var cloudEmbedding))
-                    {
-                        Normalize(cloudEmbedding);
-                        return cloudEmbedding;
-                    }
-                }
-                else
-                {
-                    _logger.LogWarning("Cloud embedding request returned status code {StatusCode}", response.StatusCode);
-                }
+                var vector = await _embeddingGenerator.GenerateVectorAsync(text);
+                return (vector.ToArray(), OnnxEmbeddingModel);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Cloud embedding request failed. Trying Ollama / Fallback.");
+                _logger.LogWarning(ex, "ONNX embedding failed. Using hashed fallback embedding.");
             }
         }
 
-        // 2. Try Local Ollama if available
-        var model = _configuration["Ollama:EmbeddingModel"] ?? "nomic-embed-text";
-        var baseUrl = _configuration["Ollama:BaseUrl"] ?? "http://localhost:11434";
-
-        try
-        {
-            var client = _httpClientFactory.CreateClient();
-            client.Timeout = TimeSpan.FromSeconds(5);
-
-            var legacyResponse = await client.PostAsJsonAsync(
-                $"{baseUrl}/api/embeddings",
-                new { model, prompt = text });
-
-            if (legacyResponse.IsSuccessStatusCode)
-            {
-                await using var stream = await legacyResponse.Content.ReadAsStreamAsync();
-                using var json = await JsonDocument.ParseAsync(stream);
-                if (TryReadEmbedding(json.RootElement, out var embedding))
-                {
-                    Normalize(embedding);
-                    return embedding;
-                }
-            }
-
-            var response = await client.PostAsJsonAsync(
-                $"{baseUrl}/api/embed",
-                new { model, input = text });
-
-            if (response.IsSuccessStatusCode)
-            {
-                await using var stream = await response.Content.ReadAsStreamAsync();
-                using var json = await JsonDocument.ParseAsync(stream);
-                if (TryReadEmbedding(json.RootElement, out var embedding))
-                {
-                    Normalize(embedding);
-                    return embedding;
-                }
-            }
-        }
-        catch (HttpRequestException ex)
-        {
-            _logger.LogWarning(ex, "Embedding request failed. Using hashed fallback embedding.");
-        }
-        catch (TaskCanceledException ex)
-        {
-            _logger.LogWarning(ex, "Embedding request timed out. Using hashed fallback embedding.");
-        }
-        catch (JsonException ex)
-        {
-            _logger.LogWarning(ex, "Embedding response parsing failed. Using hashed fallback embedding.");
-        }
-
-        return BuildHashedEmbedding(text);
-    }
-
-    private static bool TryReadEmbedding(JsonElement root, out float[] embedding)
-    {
-        // Standard OpenAI format: data[0].embedding
-        if (root.TryGetProperty("data", out var dataProperty) &&
-            dataProperty.ValueKind == JsonValueKind.Array &&
-            dataProperty.GetArrayLength() > 0)
-        {
-            var first = dataProperty[0];
-            if (first.TryGetProperty("embedding", out var embProp) && embProp.ValueKind == JsonValueKind.Array)
-            {
-                embedding = embProp.EnumerateArray().Select(item => item.GetSingle()).ToArray();
-                return embedding.Length > 0;
-            }
-        }
-
-        // Direct float array response e.g. [0.012, -0.045, ...]
-        if (root.ValueKind == JsonValueKind.Array)
-        {
-            embedding = root.EnumerateArray().Select(item => item.GetSingle()).ToArray();
-            return embedding.Length > 0;
-        }
-
-        if (root.TryGetProperty("embedding", out var embeddingProperty) && embeddingProperty.ValueKind == JsonValueKind.Array)
-        {
-            embedding = embeddingProperty.EnumerateArray().Select(item => item.GetSingle()).ToArray();
-            return embedding.Length > 0;
-        }
-
-        if (root.TryGetProperty("embeddings", out var embeddingsProperty) &&
-            embeddingsProperty.ValueKind == JsonValueKind.Array &&
-            embeddingsProperty.GetArrayLength() > 0)
-        {
-            var first = embeddingsProperty[0];
-            if (first.ValueKind == JsonValueKind.Array)
-            {
-                embedding = first.EnumerateArray().Select(item => item.GetSingle()).ToArray();
-                return embedding.Length > 0;
-            }
-        }
-
-        embedding = Array.Empty<float>();
-        return false;
+        return (BuildHashedEmbedding(text), HashedEmbeddingModel);
     }
 
     private static IEnumerable<string> ChunkText(string text, int chunkSize = 1200, int overlap = 200)
@@ -375,14 +261,13 @@ public class DocumentChunkService
         }
     }
 
-    private static double ScoreChunk(float[] queryEmbedding, DocumentChunk chunk, string query)
+    private static double ScoreChunk(
+        float[] queryEmbedding, string queryModel, float[] hashedQueryEmbedding, DocumentChunk chunk, string query)
     {
-        if (chunk.Embedding == null || chunk.Embedding.Length == 0)
-        {
-            return 0;
-        }
-
-        var cosine = CosineSimilarity(queryEmbedding, chunk.Embedding);
+        // Vectors from different models are not comparable, so mismatches are scored with the hashed embedding.
+        var cosine = chunk.EmbeddingModel == queryModel && chunk.Embedding is { Length: > 0 }
+            ? CosineSimilarity(queryEmbedding, chunk.Embedding)
+            : CosineSimilarity(hashedQueryEmbedding, BuildHashedEmbedding(chunk.Text));
         var chunkTokens = Tokenize(chunk.Text).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var queryTokens = Tokenize(query).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var overlapBoost = queryTokens.Count(token => chunkTokens.Contains(token)) * 0.03;

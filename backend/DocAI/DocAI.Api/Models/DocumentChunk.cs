@@ -14,6 +14,8 @@
 
         public float[] Embedding { get; set; }
 
+        public string? EmbeddingModel { get; set; }
+
         public DateTime CreatedAtUtc { get; set; }
     }
 }

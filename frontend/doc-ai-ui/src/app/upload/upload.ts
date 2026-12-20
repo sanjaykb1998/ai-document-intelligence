@@ -1,8 +1,7 @@
-import { Component, OnInit, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, ChangeDetectorRef, ElementRef, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Document } from '../models/document.model';
-import { SearchResult } from '../models/search-result.model';
-import { AskResponse } from '../models/ask-response.model';
+import { AskResponse, ChatMessage } from '../models/ask-response.model';
 import { Observable, BehaviorSubject, combineLatest, map, timeout, finalize } from 'rxjs';
 import { FormsModule } from '@angular/forms';
 import { DocumentService } from '../services/document';
@@ -18,23 +17,23 @@ import { Router } from '@angular/router';
 })
 export class UploadComponent implements OnInit {
 
+  @ViewChild('chatThread') private chatThread?: ElementRef<HTMLElement>;
+
   selectedFile: File | null = null;
   message = '';
   chatQuery = '';
   chatMessage = '';
-  chatAnswer = '';
-  chatSources: SearchResult[] = [];
-  get uniqueSourceFileNames(): string[] {
-    return Array.from(new Set(this.chatSources.map(s => s.fileName).filter(name => !!name)));
-  }
+  chatMessages: ChatMessage[] = [];
+  selectedDocumentIds = new Set<string>();
   isAsking = false;
-  private askWatchdog: ReturnType<typeof setTimeout> | null = null;
 
   private documentsSubject = new BehaviorSubject<Document[]>([]);
   documents$ = this.documentsSubject.asObservable();
+  processedDocuments$ = this.documents$.pipe(
+    map(docs => docs.filter(d => d.status === 'Processed'))
+  );
   searchText$ = new BehaviorSubject<string>('');
   filteredDocuments$: Observable<Document[]>;
-  semanticResults: SearchResult[] = [];
   loggedInUsername = '';
   isTextModalOpen = false;
   modalTitle = '';
@@ -100,54 +99,57 @@ export class UploadComponent implements OnInit {
     const query = this.chatQuery.trim();
     if (!query) {
       this.chatMessage = 'Enter a question to ask';
-      this.chatAnswer = '';
-      this.chatSources = [];
       return;
     }
 
-    this.chatMessage = 'Thinking...';
-    this.chatAnswer = '';
-    this.chatSources = [];
+    const history = this.chatMessages.map(({ role, content }) => ({ role, content }));
+    this.chatMessages.push({ role: 'user', content: query });
+    this.chatQuery = '';
+    this.chatMessage = '';
     this.isAsking = true;
-    this.clearAskWatchdog();
-    this.askWatchdog = setTimeout(() => {
-      if (!this.isAsking) {
-        return;
-      }
+    this.scrollChatToBottom();
 
-      this.isAsking = false;
-      this.chatMessage = 'Request timed out. Please check backend and Ollama, then try again.';
-      this.cdr.detectChanges();
-    }, 32000);
-
-    this.documentService.askQuestion(query).pipe(
+    this.documentService.askQuestion(query, history, [...this.selectedDocumentIds]).pipe(
       timeout(30000),
       finalize(() => {
         this.isAsking = false;
-        this.clearAskWatchdog();
         this.cdr.detectChanges();
+        this.scrollChatToBottom();
       })
     ).subscribe({
       next: (response: AskResponse) => {
-        this.isAsking = false;
-        this.chatMessage = '';
-        const normalizedAnswer = response?.answer ?? response?.Answer ?? '';
-        const normalizedSources = response?.sources ?? response?.Sources ?? [];
-        this.chatAnswer = typeof normalizedAnswer === 'string' ? normalizedAnswer : '';
-        this.chatSources = Array.isArray(normalizedSources) ? normalizedSources : [];
-
-        if (!this.chatAnswer) {
-          this.chatMessage = 'No answer was returned by the server.';
-        }
-
-        this.cdr.detectChanges();
+        this.chatMessages.push({
+          role: 'assistant',
+          content: response?.answer || 'No answer was returned by the server.',
+          sources: Array.from(new Set((response?.sources ?? []).map(s => s.fileName).filter(name => !!name)))
+        });
       },
       error: () => {
-        this.isAsking = false;
-        this.chatMessage = 'Could not generate an answer. Please verify backend + Ollama are running.';
-        this.chatAnswer = '';
-        this.chatSources = [];
-        this.cdr.detectChanges();
+        this.chatMessage = 'Could not generate an answer. Please try again.';
+      }
+    });
+  }
+
+  newChat() {
+    this.chatMessages = [];
+    this.chatMessage = '';
+  }
+
+  toggleDocument(id: string) {
+    if (!this.selectedDocumentIds.delete(id)) {
+      this.selectedDocumentIds.add(id);
+    }
+  }
+
+  clearDocumentSelection() {
+    this.selectedDocumentIds.clear();
+  }
+
+  private scrollChatToBottom() {
+    setTimeout(() => {
+      const thread = this.chatThread?.nativeElement;
+      if (thread) {
+        thread.scrollTop = thread.scrollHeight;
       }
     });
   }
@@ -210,6 +212,7 @@ export class UploadComponent implements OnInit {
     this.documentService.deleteDocument(doc.id).subscribe({
       next: () => {
         this.message = 'Document deleted';
+        this.selectedDocumentIds.delete(doc.id);
         this.loadDocuments();
       },
       error: () => {
@@ -222,12 +225,5 @@ export class UploadComponent implements OnInit {
     this.isTextModalOpen = false;
     this.modalTitle = '';
     this.modalText = '';
-  }
-
-  private clearAskWatchdog() {
-    if (this.askWatchdog) {
-      clearTimeout(this.askWatchdog);
-      this.askWatchdog = null;
-    }
   }
 }

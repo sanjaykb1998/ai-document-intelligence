@@ -1,8 +1,12 @@
+using Azure;
+using Azure.AI.DocumentIntelligence;
 using DocAI.Api.Data;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using Microsoft.SemanticKernel;
+using Microsoft.SemanticKernel.Connectors.Onnx;
 using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -10,9 +14,7 @@ var builder = WebApplication.CreateBuilder(args);
 // Add services to the container.
 
 builder.Services.AddControllers();
-// Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
 
 var databasePath = Path.Combine(builder.Environment.ContentRootPath, "App_Data", "docai.db");
 Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
@@ -25,7 +27,36 @@ builder.Services.AddScoped<DocumentTextService>();
 builder.Services.AddScoped<DocumentChunkService>();
 builder.Services.AddScoped<DocumentProcessorService>();
 builder.Services.AddScoped<RagService>();
-builder.Services.AddHttpClient();
+
+// Azure Document Intelligence reads scanned PDFs and images when both settings are configured; otherwise extraction is local.
+var documentIntelligenceSettings = builder.Configuration.GetSection("DocumentIntelligence");
+if (!string.IsNullOrWhiteSpace(documentIntelligenceSettings["Endpoint"]) &&
+    !string.IsNullOrWhiteSpace(documentIntelligenceSettings["ApiKey"]))
+{
+    builder.Services.AddSingleton(new DocumentIntelligenceClient(
+        new Uri(documentIntelligenceSettings["Endpoint"]!),
+        new AzureKeyCredential(documentIntelligenceSettings["ApiKey"]!)));
+}
+
+// Semantic embeddings run in-process with all-MiniLM-L6-v2; without the model files the hashed fallback is used.
+var embeddingModelPath = Path.Combine(builder.Environment.ContentRootPath, "EmbeddingModel", "model.onnx");
+var embeddingVocabPath = Path.Combine(builder.Environment.ContentRootPath, "EmbeddingModel", "vocab.txt");
+if (File.Exists(embeddingModelPath) && File.Exists(embeddingVocabPath))
+{
+#pragma warning disable SKEXP0070
+    builder.Services.AddBertOnnxEmbeddingGenerator(
+        embeddingModelPath,
+        embeddingVocabPath,
+        new BertOnnxOptions { PoolingMode = EmbeddingPoolingMode.Mean, NormalizeEmbeddings = true });
+#pragma warning restore SKEXP0070
+}
+
+// Groq exposes an OpenAI-compatible API, so Semantic Kernel's OpenAI connector targets it directly.
+var llmSettings = builder.Configuration.GetSection("Llm");
+builder.Services.AddOpenAIChatCompletion(
+    modelId: llmSettings["Model"] ?? "openai/gpt-oss-120b",
+    endpoint: new Uri(llmSettings["BaseUrl"] ?? "https://api.groq.com/openai/v1"),
+    apiKey: llmSettings["ApiKey"]);
 
 builder.Services.AddCors(options =>
 {

@@ -22,11 +22,41 @@
   <!-- Main Dashboard Container -->
   <div class="main-container">
 
-    <!-- Top Section: Ask AI & Search (Full Width) -->
+    <!-- Top Section: Chat with documents (Full Width) -->
     <div class="ai-chat-card fade-in-up delay-1">
       <div class="card-header-row">
-        <h4><span class="card-icon glow-icon">💬</span> Ask AI / Search Documents</h4>
-        <span class="ai-badge">RAG Powered</span>
+        <h4><span class="card-icon glow-icon">💬</span> Chat with your documents</h4>
+        <div class="chat-header-actions">
+          <button type="button" class="view-btn" (click)="newChat()" [disabled]="isAsking || chatMessages.length === 0">
+            New chat
+          </button>
+          <span class="ai-badge">RAG Powered</span>
+        </div>
+      </div>
+
+      <div *ngIf="(processedDocuments$ | async) as processedDocuments" class="doc-filter">
+        <ng-container *ngIf="processedDocuments.length > 0">
+          <span class="doc-filter-label">Search in:</span>
+          <button type="button" class="doc-chip" [class.active]="selectedDocumentIds.size === 0"
+                  (click)="clearDocumentSelection()">
+            All documents
+          </button>
+          <button type="button" class="doc-chip" *ngFor="let doc of processedDocuments"
+                  [class.active]="selectedDocumentIds.has(doc.id)" (click)="toggleDocument(doc.id)"
+                  title="{{ doc.fileName }}">
+            📄 {{ doc.fileName }}
+          </button>
+        </ng-container>
+      </div>
+
+      <div *ngIf="chatMessages.length > 0 || isAsking" #chatThread class="chat-thread">
+        <div *ngFor="let chat of chatMessages" class="chat-bubble" [ngClass]="chat.role">
+          <div class="bubble-text">{{ chat.content }}</div>
+          <div *ngIf="chat.sources?.length" class="sources-list bubble-sources">
+            <span *ngFor="let fileName of chat.sources" class="source-badge">📄 {{ fileName }}</span>
+          </div>
+        </div>
+        <div *ngIf="isAsking" class="chat-bubble assistant thinking">Thinking...</div>
       </div>
 
       <div class="search-section">
@@ -34,7 +64,7 @@
           type="text"
           [(ngModel)]="chatQuery"
           (keyup.enter)="askQuestion()"
-          placeholder="Ask a question like ChatGPT or search document content..."
+          placeholder="Ask about your documents, then ask follow-up questions..."
           class="search-input ai-search-input" />
         <button type="button" class="upload-btn ask-btn" (click)="askQuestion()" [disabled]="isAsking">
           <span *ngIf="!isAsking">✨ Ask AI</span>
@@ -42,22 +72,8 @@
         </button>
       </div>
 
-      <div *ngIf="chatMessage" class="message">
+      <div *ngIf="chatMessage" class="message error">
         {{ chatMessage }}
-      </div>
-
-      <div *ngIf="chatAnswer" class="chat-answer glowing-answer">
-        <div class="answer-header">💡 AI Response</div>
-        {{ chatAnswer }}
-      </div>
-
-      <div *ngIf="uniqueSourceFileNames.length > 0" class="sources-section">
-        <h5>Sources Cited</h5>
-        <div class="sources-list">
-          <span *ngFor="let fileName of uniqueSourceFileNames" class="source-badge">
-            📄 {{ fileName }}
-          </span>
-        </div>
       </div>
     </div>
 

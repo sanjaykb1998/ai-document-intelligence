@@ -1,16 +1,30 @@
 using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
+using Azure;
+using Azure.AI.DocumentIntelligence;
 using Tesseract;
 using UglyToad.PdfPig;
 
 public class DocumentTextService
 {
-    private readonly IWebHostEnvironment _environment;
+    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"
+    };
 
-    public DocumentTextService(IWebHostEnvironment environment)
+    private readonly IWebHostEnvironment _environment;
+    private readonly ILogger<DocumentTextService> _logger;
+    private readonly DocumentIntelligenceClient? _documentIntelligence;
+
+    public DocumentTextService(
+        IWebHostEnvironment environment,
+        ILogger<DocumentTextService> logger,
+        DocumentIntelligenceClient? documentIntelligence = null)
     {
         _environment = environment;
+        _logger = logger;
+        _documentIntelligence = documentIntelligence;
     }
 
     public async Task<string> ExtractTextAsync(string filePath)
@@ -21,14 +35,46 @@ public class DocumentTextService
         }
 
         var extension = Path.GetExtension(filePath).ToLowerInvariant();
+        if (extension == ".pdf")
+        {
+            // PdfPig reads digital PDFs in full; a PDF with no text layer is scanned and needs OCR.
+            var text = await ExtractFromPdfAsync(filePath);
+            return string.IsNullOrWhiteSpace(text)
+                ? await TryExtractWithDocumentIntelligenceAsync(filePath) ?? text
+                : text;
+        }
+
+        if (ImageExtensions.Contains(extension))
+        {
+            return await TryExtractWithDocumentIntelligenceAsync(filePath) ?? await ExtractFromImageAsync(filePath);
+        }
+
         return extension switch
         {
-            ".pdf" => await ExtractFromPdfAsync(filePath),
             ".docx" => await ExtractFromDocxAsync(filePath),
             ".txt" => await ExtractFromTxtAsync(filePath),
-            ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff" => await ExtractFromImageAsync(filePath),
             _ => throw new NotSupportedException($"Unsupported file type: {extension}")
         };
+    }
+
+    private async Task<string?> TryExtractWithDocumentIntelligenceAsync(string filePath)
+    {
+        if (_documentIntelligence == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var content = BinaryData.FromBytes(await File.ReadAllBytesAsync(filePath));
+            var operation = await _documentIntelligence.AnalyzeDocumentAsync(WaitUntil.Completed, "prebuilt-read", content);
+            return string.IsNullOrWhiteSpace(operation.Value.Content) ? null : operation.Value.Content;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Azure Document Intelligence failed for {FileName}", Path.GetFileName(filePath));
+            return null;
+        }
     }
 
     private static Task<string> ExtractFromPdfAsync(string filePath)

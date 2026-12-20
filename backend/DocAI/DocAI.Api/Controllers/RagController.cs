@@ -35,7 +35,7 @@ public class RagController : ControllerBase
         {
             return Unauthorized("Invalid token");
         }
-        var response = await _ragService.AskAsync(userId, request.Query);
+        var response = await _ragService.AskAsync(userId, request);
         return Ok(response);
     }
 }
